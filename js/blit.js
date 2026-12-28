@@ -1,5 +1,5 @@
 // Cache tripwire: see con.js.
-export const MODULE_STAGE = 'stage12.202';
+export const MODULE_STAGE = 'stage12.203';
 
 // uDuke - the 2D layer in software: tiles written straight into the frame's
 // pixels, as Build's rotatesprite writes into the frame buffer.
@@ -110,19 +110,24 @@ export function blitPlaced(dst, dw, dh, src, at, clipH = dh, scale = 1) {
 
 /**
  * The renderer's column-major view (sw x sh, index x * sh + y) into the
- * row-major frame dst (dw wide), rows 0..sh-1. In 16x16 blocks, so neither
- * side strides through more than a block's worth of cache lines at a time.
+ * row-major frame dst (dw wide), rows 0..sh-1. Eight columns at a time, 32
+ * rows deep: eight reads that each run on in their own column, eight writes
+ * side by side in one row.
  */
 export function columnsInto(dst, dw, src, sw, sh) {
-	const B = 16;
-	for (let x0 = 0; x0 < sw; x0 += B) {
-		const x1 = Math.min(sw, x0 + B);
-		for (let y0 = 0; y0 < sh; y0 += B) {
-			const y1 = Math.min(sh, y0 + B);
-			for (let y = y0; y < y1; y++) {
-				const o = y * dw;
-				for (let x = x0; x < x1; x++) dst[o + x] = src[x * sh + y];
+	const B = 32, w8 = sw & ~7;
+	for (let y0 = 0; y0 < sh; y0 += B) {
+		const y1 = Math.min(sh, y0 + B);
+		let x = 0;
+		for (; x < w8; x += 8) {
+			const a = x * sh, b = a + sh, c = b + sh, d = c + sh, e = d + sh, f = e + sh, g = f + sh, h = g + sh;
+			for (let y = y0, o = y0 * dw + x; y < y1; y++, o += dw) {
+				dst[o] = src[a + y]; dst[o + 1] = src[b + y]; dst[o + 2] = src[c + y]; dst[o + 3] = src[d + y];
+				dst[o + 4] = src[e + y]; dst[o + 5] = src[f + y]; dst[o + 6] = src[g + y]; dst[o + 7] = src[h + y];
 			}
+		}
+		for (; x < sw; x++) {
+			for (let y = y0, o = y0 * dw + x; y < y1; y++, o += dw) dst[o] = src[x * sh + y];
 		}
 	}
 }

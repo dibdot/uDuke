@@ -3,7 +3,7 @@
 // from its cache showed up as 'HEALTH undefined' — a field the stale
 // player.js did not have. That is the third stale-cache report; this makes
 // the fourth say which file.
-export const MODULE_STAGE = 'stage12.202';
+export const MODULE_STAGE = 'stage12.203';
 
 /**
  * How far behind the stored depth a sprite may be and still be drawn.
@@ -613,7 +613,7 @@ export class Renderer {
 	#declare() {
 		// the page's and the mirror pass's
 		this.prof = null; this.debugSprite = -1;
-		this.clipLo = null; this.clipHi = null; this.inMirrorPass = false;
+		this.clipLo = null; this.clipHi = null; this.clipTop = null; this.clipBot = null; this.inMirrorPass = false;
 		// render()'s per-frame state
 		this.mode = 0; this.fadeRate = 0; this.clock = 0; this.wallV = 0; this.horiz = 0;
 		this.probeX = 0; this.probeY = 0; this.probeIdx = 0; this.probe = null; this.pUV = null;
@@ -623,7 +623,7 @@ export class Renderer {
 		this.fx = 0; this.fy = 0; this.rx = 0; this.ry = 0;
 		this.got = null; this.wallSeen = null; this.wallSlot = null; this.wallTaken = null; this.stamp = 0;
 		this.scanned = null; this.bunches = null; this.masked = null; this.stats = null;
-		this.mirrorSeen = -1; this.mirrorDist = 0; this.scratch = null; this.skyCache = null;
+		this.mirrorSeen = -1; this.mirrorDist = 0; this.scratch = null; this.mirrorTop = null; this.mirrorBot = null; this.skyCache = null;
 	}
 
 	resize(width, height) {
@@ -657,6 +657,8 @@ export class Renderer {
 		// the sprite drawer ask the wall instead of the depth.
 		this.wallOf = new Int16Array(width * height);
 		this.umost = new Int16Array(width);
+		// A floor sprite's row table (#drawFloorSprite).
+		this.fsDist = new Float64Array(height); this.fsLut = new Int32Array(height);
 		// A face sprite's texel row per screen row (#drawFaceSprite).
 		this.rowTex = new Int32Array(height);
 		this.dmost = new Int16Array(width);
@@ -672,6 +674,8 @@ export class Renderer {
 		this.invRow = new Float32Array(height);
 		this.invRowF = new Float32Array(height);
 		this.rowK = new Float32Array(height);
+		// The mirror's rows per column, made at the first mirror (#drawMirror).
+		this.mirrorTop = null; this.mirrorBot = null;
 		this.horizon = this.halfH;
 		this.tabHorizon = NaN;
 		this.#retable(this.halfH);
@@ -841,9 +845,6 @@ export class Renderer {
 		let pt = P ? performance.now() : 0;
 		const lap = P ? (k) => { const n = performance.now(); P[k] = (P[k] ?? 0) + n - pt; pt = n; } : null;
 
-		this.pixels.fill(this.mode >= MODE_FULLBRIGHT ? UNPAINTED : BACKGROUND);
-		this.depth.fill(0);
-		this.wallOf.fill(-1);
 		this.curWall = -1;
 		this.umost.fill(0);
 		this.dmost.fill(height - 1);
@@ -851,11 +852,18 @@ export class Renderer {
 		// mirror's scratch pass, which is asked for the mirror's columns only
 		// (#drawMirror sets clipLo/clipHi). Outside them the clip arrays start
 		// closed, so walls and flats skip those columns, and the sprite and
-		// masked-wall loops are cut to the window.
+		// masked-wall loops are cut to the window. Inside them clipTop/clipBot
+		// give the rows wanted of each. The buffers are cleared for the pass's
+		// columns only; they are column-major, so that is one run.
 		this.colLo = Math.max(0, this.clipLo ?? 0);
 		this.colHi = Math.min(width - 1, this.clipHi ?? width - 1);
 		for (let x = 0; x < this.colLo; x++) { this.umost[x] = 1; this.dmost[x] = 0; }
 		for (let x = this.colHi + 1; x < width; x++) { this.umost[x] = 1; this.dmost[x] = 0; }
+		if (this.clipTop) for (let x = this.colLo; x <= this.colHi; x++) { this.umost[x] = this.clipTop[x]; this.dmost[x] = this.clipBot[x]; }
+		const c0 = this.colLo * height, c1 = (this.colHi + 1) * height;
+		this.pixels.fill(this.mode >= MODE_FULLBRIGHT ? UNPAINTED : BACKGROUND, c0, c1);
+		this.depth.fill(0, c0, c1);
+		this.wallOf.fill(-1, c0, c1);
 
 		// Opt-in: one byte per pixel, cleared per frame. Off by default so the
 		// interactive path pays nothing for it.
@@ -1044,6 +1052,29 @@ export class Renderer {
 		const dx = w2.x - w.x, dy = w2.y - w.y;
 		const jj = dx * dx + dy * dy;
 		if (jj === 0 || w.nextSector < 0) return;
+		// Only the mirror's own pixels are copied back, flipped, so only its
+		// columns are rendered, and of each only the rows from its first to its
+		// last pixel: what the main pass tagged in wallOf. A mirror that was
+		// projected but lies behind other walls has no pixel at all, and then
+		// there is no second pass.
+		const W = this.width, H = this.height, wallOf = this.wallOf;
+		const me = this.wallSeen[wi] === this.stamp ? this.scanned[this.wallSlot[wi]] : null;
+		const ex1 = me ? Math.max(0, me.x1) : 0, ex2 = me ? Math.min(W - 1, me.x2) : W - 1;
+		const top = this.mirrorTop ??= new Int16Array(W), bot = this.mirrorBot ??= new Int16Array(W);
+		let mx1 = W, mx2 = -1;
+		for (let x = ex1; x <= ex2; x++) {
+			const o = x * H;
+			let a = 0, b = H - 1;
+			while (a < H && wallOf[o + a] !== wi) a++;
+			while (b > a && wallOf[o + b] !== wi) b--;
+			// indexed by the scratch pass's column; an empty one starts closed
+			const sx = W - 1 - x;
+			if (a === H) { top[sx] = 1; bot[sx] = 0; continue; }
+			top[sx] = a; bot[sx] = b;
+			if (mx1 === W) mx1 = x;
+			mx2 = x;
+		}
+		if (mx2 < 0) return;
 		const cam = this.cam;
 		const ii = ((cam.x - w.x) * dx + (cam.y - w.y) * dy) * 2;
 		const tx = (w.x * 2) + Math.floor(dx * ii / jj) - cam.x;
@@ -1051,15 +1082,17 @@ export class Renderer {
 		const wallAng = Math.round(Math.atan2(dy, dx) * 1024 / Math.PI) & 2047;
 		const tang = ((wallAng << 1) - cam.ang) & 2047;
 		if (!this.scratch || this.scratch.width !== this.width || this.scratch.height !== this.height) {
-			this.scratch = new Renderer(this.width, this.height, this.fov);
+			// The same projection as this view's: without refHeight, horPlus and
+			// tall the scratch pass took its vertical focal length and horiz unit
+			// from the viewport's height and the widened fov, and the reflection
+			// came out squashed — to 0.83 of its height with the status bar, 0.75
+			// at 16:9, 0.62 with both.
+			this.scratch = new Renderer(this.width, this.height, this.fov,
+				{ refHeight: this.refHeight, horPlus: this.horPlus, tall: this.tall });
 		}
 		const sc = this.scratch;
-		// Only the mirror's own columns are copied back, flipped, so only those
-		// are rendered: the main pass's projection of the mirror wall gives them.
-		const W = this.width, H = this.height;
-		const me = this.wallSeen[wi] === this.stamp ? this.scanned[this.wallSlot[wi]] : null;
-		const mx1 = me ? Math.max(0, me.x1) : 0, mx2 = me ? Math.min(W - 1, me.x2) : W - 1;
 		sc.clipLo = W - 1 - mx2; sc.clipHi = W - 1 - mx1;
+		sc.clipTop = top; sc.clipBot = bot;
 		const mcam = { x: tx, y: ty, z: cam.z, ang: tang, horiz: cam.horiz, sectNum: w.nextSector };
 		// The actors' view frames are chosen for the camera that looks at them:
 		// for the mirror that is the reflected one (Duke calls animatesprites
@@ -1070,10 +1103,9 @@ export class Renderer {
 		sc.inMirrorPass = false;
 		if (this.res.animateFor) this.res.animateFor(cam);
 		for (let x = mx1; x <= mx2; x++) {
-			const o = x * H, so = (W - 1 - x) * H;
-			for (let y = 0; y < H; y++) {
-				if (this.wallOf[o + y] !== wi) continue;
-				this.pixels[o + y] = sc.pixels[so + y];
+			const sx = W - 1 - x, o = x * H, so = sx * H;
+			for (let y = top[sx], yb = bot[sx]; y <= yb; y++) {
+				if (wallOf[o + y] === wi) this.pixels[o + y] = sc.pixels[so + y];
 			}
 		}
 		this.stats.mirror = { wall: wi, sector: w.nextSector, tx, ty, tang };
@@ -1607,24 +1639,27 @@ export class Renderer {
 
 		const tpx = tile.pixels, wallOf = this.wallOf, cw = this.curWall;
 		const probeCol = this.probeX === x;
-		// Nearly every wall tile is a power of two tall. For v >= 0 the float
-		// remainder truncated is the truncated v masked — fmod is exact — so the
-		// mask is the same texel, without a floating-point division per pixel.
-		// Negative v and other heights keep the remainder.
+		// The texel row is floor(v) modulo the tile's height, in integers: a mask
+		// where the height is a power of two (nearly every wall tile), else the
+		// integer remainder. Both hold for negative v, which is no rarity — every
+		// wall anchored at its bottom (cstat bit 2) runs from below zero up to
+		// it. A floating-point `v % h` is a library call per pixel. The floor is
+		// spelled out as truncate and step down: in Chrome that is measurably
+		// cheaper than Math.floor in a loop this tight, and exact.
 		const hm = (h & (h - 1)) === 0 ? h - 1 : -1;
-		for (let y = y0; y <= y1; y++, v += vStep) {
-			const i = x * height + y;
+		for (let y = y0, i = x * height + y0; y <= y1; y++, i++, v += vStep) {
 			if (zbuf[i] !== 0) {
 				if (invZ > zbuf[i]) this.stats.sortErrors++;
 				else continue;
 			}
-			let iv;
-			if (hm >= 0 && v >= 0 && v < 2147483648) iv = (v | 0) & hm;
-			else { iv = v % h; if (iv < 0) iv += h; }
+			let iv = v | 0;
+			if (v < iv) iv--;
+			if (hm >= 0) iv &= hm;
+			else { iv = (iv % h) | 0; if (iv < 0) iv += h; }
 			zbuf[i] = invZ;
 			wallOf[i] = cw;
-			pixels[i] = shadeLuts[lut + tpx[col + (iv | 0)]];
-			if (probeCol) { this.#uvAt(i, u, iv | 0); this.#hit(i); }
+			pixels[i] = shadeLuts[lut + tpx[col + iv]];
+			if (probeCol) { this.#uvAt(i, u, iv); this.#hit(i); }
 		}
 	}
 
@@ -1784,11 +1819,11 @@ export class Renderer {
 			for (let y = ya; y <= yb; y++, v += vStep) {
 				const i = x * height + y;
 				if (invZ < zbuf[i] * (1 - SPRITE_DEPTH_TIE)) continue;
-				// The mask instead of the remainder where they agree; see #texColumn.
-				let iv;
-				if (thm >= 0 && v >= 0 && v < 2147483648) iv = (v | 0) & thm;
-				else { iv = v % th; if (iv < 0) iv += th; }
-				const texel = tpx[col + (iv | 0)];
+				let iv = v | 0;                             // see #texColumn
+				if (v < iv) iv--;
+				if (thm >= 0) iv &= thm;
+				else { iv = (iv % th) | 0; if (iv < 0) iv += th; }
+				const texel = tpx[col + iv];
 				if (texel === 255) continue;
 				zbuf[i] = invZ;
 				wallOf[i] = cw;
@@ -2204,7 +2239,7 @@ export class Renderer {
 	#drawFloorSprite(spr, sec, spriteIdx = -1) {
 		const trans = (spr.cstat & 2) !== 0, transRev = (spr.cstat & 512) !== 0;
 		this.#markSprite(spr, spriteIdx, 'floor');
-		const { halfW, horizon, focalX, focalY, cam, width, height, pixels, depth: zbuf, invRow, invRowF } = this;
+		const { halfW, horizon, focalX, focalY, cam, width, height, pixels, depth: zbuf, invRow } = this;
 
 		// animatesprites' pick, when the CON has one; the map's tile otherwise.
 		const tile = this.#tile(spr.dispPicNum ?? spr.picNum);
@@ -2257,35 +2292,58 @@ export class Renderer {
 		const spriteLuts = this.#luts(spr.dispPal ?? spr.pal);
 		let drawn = false;
 
-		// Row by row: every pixel here reads and writes only itself, so the order
-		// is free, and along a row the depth, the shade and half of the world
-		// point are constant. Column by column the same work strode through the
-		// frame a row apart — and an unsafe bounding box is the whole frame.
+		// Along a row the depth and the shade are constant: tabulated first.
+		// The pixels then go column by column, the way the buffers lie
+		// (resize()). Down a column the tile coordinates are affine in the
+		// row's depth, tu = u0 + dist * du and tv = v0 + dist * dv, as in
+		// #flatSpan, so the rectangle's edges bound the depth: a column is only
+		// walked between the nearest and the farthest depth at which it can
+		// lie inside. Two rows of margin absorb the rounding of the inversion;
+		// the bounds test in the loop still decides every pixel. With a corner
+		// behind the near plane the box above is the whole frame, and most
+		// columns then meet the sprite in few rows or none.
 		const tpx = tile.pixels, worldW = m.worldW, worldH = m.worldH;
 		const baseShade = spr.dispShade ?? spr.shade, tie = 1 - SPRITE_DEPTH_TIE;
-		const { fx, fy, rx, ry } = this;
-		const probeRow = this.probeY;
+		const { fx, fy, rx, ry, fsDist, fsLut } = this;
 		for (let y = y1; y <= y2; y++) {
-			const inv = invRow[y];
-			if (inv === 0) continue;
-			const dist = k * inv;
-			if (dist <= 0) continue;
-			const invZ = 1 / dist;
-			const ky = invRowF[y];
-			const bx = cam.x + fx * dist, by = cam.y + fy * dist;
-			const lut = this.shade(baseShade, dist, sec.visibility) * 256;
-			for (let x = x1; x <= x2; x++) {
-				const i = x * height + y;
-				if (invZ < zbuf[i] * tie) continue;
-
-				const off = (x + 0.5 - halfW) * k * ky;
-				const relx = bx + rx * off - cx;
-				const rely = by + ry * off - cy;
-
-				const tu = relx * ux + rely * uy;
+			const dist = k * invRow[y];
+			fsDist[y] = dist;
+			fsLut[y] = dist > 0 ? this.shade(baseShade, dist, sec.visibility) * 256 : -1;
+		}
+		const ex = cam.x - cx, ey = cam.y - cy;
+		const u0 = ex * ux + ey * uy, v0 = ex * vx + ey * vy;
+		for (let x = x1; x <= x2; x++) {
+			const lx = (x + 0.5 - halfW) / focalY;
+			const hx = fx + rx * lx, hy = fy + ry * lx;
+			const du = hx * ux + hy * uy, dv = hx * vx + hy * vy;
+			// the depths at which 0 <= tu < worldW and 0 <= tv < worldH
+			let near = 0, far = Infinity;
+			if (du !== 0) {
+				const a = -u0 / du, b = (worldW - u0) / du;
+				near = Math.max(near, Math.min(a, b)); far = Math.min(far, Math.max(a, b));
+			} else if (u0 < 0 || u0 >= worldW) continue;
+			if (dv !== 0) {
+				const a = -v0 / dv, b = (worldH - v0) / dv;
+				near = Math.max(near, Math.min(a, b)); far = Math.min(far, Math.max(a, b));
+			} else if (v0 < 0 || v0 >= worldH) continue;
+			// not `near > far`: a column grazing a corner is left to the margin
+			if (near > far * (1 + 1e-9)) continue;
+			// dist = k / (y + 0.5 - horizon), so the far depth is the row nearest
+			// the horizon, below it (k > 0) or above it.
+			const yn = near > 0 ? k / near + horizon - 0.5 : (k > 0 ? Infinity : -Infinity);
+			const yf = k / far + horizon - 0.5;
+			const ya = Math.max(y1, Math.floor(Math.min(yn, yf)) - 2), yb = Math.min(y2, Math.ceil(Math.max(yn, yf)) + 2);
+			const probeCol = this.probeX === x;
+			for (let y = ya, i = x * height + ya; y <= yb; y++, i++) {
+				const lut = fsLut[y];
+				if (lut < 0) continue;
+				const dist = fsDist[y];
+				const tu = u0 + dist * du;
 				if (tu < 0 || tu >= worldW) continue;
-				const tv = relx * vx + rely * vy;
+				const tv = v0 + dist * dv;
 				if (tv < 0 || tv >= worldH) continue;
+				const invZ = 1 / dist;
+				if (invZ < zbuf[i] * tie) continue;
 
 				const texel = tpx[
 					clamp(Math.floor(tu / worldW * tw), 0, tw - 1) * th +
@@ -2294,7 +2352,7 @@ export class Renderer {
 				zbuf[i] = invZ;
 				const c = spriteLuts[lut + texel];
 				pixels[i] = trans ? Renderer.blend(pixels[i], c, transRev) : c;
-				if (y === probeRow) this.#hit(i);
+				if (probeCol) this.#hit(i);
 				drawn = true;
 			}
 		}
